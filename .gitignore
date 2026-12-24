@@ -1,0 +1,11 @@
+.env*
+*.pem
+*.key
+*.pfx
+*.user
+.DS_Store
+bin/
+obj/
+artifacts/
+artifacts-*/
+whscheduler-layout-preview/

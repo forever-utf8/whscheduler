@@ -1,0 +1,11 @@
+.git
+.env*
+*.pem
+*.key
+*.pfx
+**/obj
+**/bin
+**/*.user
+artifacts
+artifacts-*
+whscheduler-layout-preview
