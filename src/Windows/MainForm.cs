@@ -8,7 +8,7 @@ namespace WHScheduler.Windows;
 
 internal sealed class MainForm : Form
 {
-    private readonly SettingsStore _store;
+    private readonly PortableStore _store;
     private readonly ProcessController _processes = new(new WindowsTargetCatalog(), new PsSuspendCommand());
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 800 };
     private readonly NotifyIcon _tray;
@@ -20,28 +20,38 @@ internal sealed class MainForm : Form
     private string? _processMessage;
     private IReadOnlyList<TargetObservation> _observations = [];
     private Settings _settings = new();
+    private ExecutionEntry[] _history = [];
     private string? _storageError;
     private string? _startupError;
     private bool _changing;
     private bool _exitRequested;
     private bool _observing;
+    private bool _needsObservation = true;
+    private bool _dispatchIsScheduled;
+    private int _observationVersion;
     private CancellationTokenSource? _dispatch;
     private DateTimeOffset? _previous;
     private long _previousTick;
     private long _nextObservation;
     private int _resetClock;
 
-    public MainForm(SettingsStore store)
+    public MainForm(PortableStore store)
     {
         _store = store;
-        try { _settings = _store.Load(); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+        try { _settings = _store.LoadSettings(); }
+        catch (Exception ex) when (IsStorageFailure(ex))
         {
-            _storageError = $"无法读取设置，调度已停用。{ex.Message}";
+            _storageError = $"无法读取程序目录中的 settings.json。{ex.Message}";
+        }
+        try { _history = _store.LoadHistory(); }
+        catch (Exception ex) when (IsStorageFailure(ex))
+        {
+            var error = $"无法读取程序目录中的 execution.log。{ex.Message}";
+            _storageError = _storageError is null ? error : $"{_storageError}\n{error}";
         }
         RecoverInterrupted();
 
-        Text = "WHScheduler · 进程调度";
+        Text = "WHScheduler";
         Font = new Font("Microsoft YaHei UI", 10F);
         AutoScaleMode = AutoScaleMode.None; // Dashboard measures its contents using the current monitor DPI.
         FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -65,6 +75,7 @@ internal sealed class MainForm : Form
         _dashboard.EditButton.Click += (_, _) => EditOneShot();
         _dashboard.CancelButton.Click += (_, _) => CancelOneShot();
         _dashboard.TargetButton.Click += (_, _) => EditTarget();
+        _dashboard.ProcessActionRequested += (instance, action) => Dispatch(action, instance);
         SystemEvents.PowerModeChanged += PowerChanged;
         SystemEvents.TimeChanged += TimeChanged;
         _timer.Tick += (_, _) => Poll();
@@ -78,12 +89,16 @@ internal sealed class MainForm : Form
     private void RecoverInterrupted()
     {
         var claimed = _settings.OneShot is { State: OneShotState.Claimed } ? _settings.OneShot : null;
-        if (claimed is null && !_settings.Log.Any(entry => entry.Pending)) return;
+        if (_storageError is not null || (claimed is null && !_history.Any(entry => entry.Pending))) return;
         const string interrupted = "上次执行中断，结果未知，不会重试。";
-        var log = _settings.Log.Select(entry => entry.Pending ? entry with { Pending = false, Result = interrupted } : entry).ToArray();
-        if (claimed is not null && !_settings.Log.Any(entry => entry.Pending && entry.Action == $"一次性{Caption(claimed.Action)}"))
-            log = ExecutionHistory.Add(log, new(Guid.NewGuid(), DateTimeOffset.Now, $"一次性{Caption(claimed.Action)}", interrupted));
-        Commit(_settings with { Log = log, OneShot = claimed is null ? _settings.OneShot : claimed with { State = OneShotState.Failed } });
+        var log = _history.Select(entry => entry.Pending ? entry with { Pending = false, Result = interrupted } : entry).ToArray();
+        if (claimed is not null)
+        {
+            if (!_history.Any(entry => entry.Pending && entry.Action == $"一次性{Caption(claimed.Action)}"))
+                log = ExecutionHistory.Add(log, new(Guid.NewGuid(), DateTimeOffset.Now, $"一次性{Caption(claimed.Action)}", interrupted));
+            if (!Commit(_settings with { OneShot = claimed with { State = OneShotState.Failed } })) return;
+        }
+        CommitHistory(log);
     }
 
     private void MarkOnline()
@@ -108,35 +123,48 @@ internal sealed class MainForm : Form
             _settings.OneShot, _settings.LastFixedSlot);
         _previous = now;
         _previousTick = stamp;
-        if (decision.MissedOneShot && _settings.OneShot is { State: OneShotState.Pending } missed)
+        if (_storageError is null && decision.MissedOneShot && _settings.OneShot is { State: OneShotState.Pending } missed)
         {
             var entry = new ExecutionEntry(Guid.NewGuid(), now, $"一次性{Caption(missed.Action)}",
                 "已错过：到点时程序未连续运行、调度关闭或仍在执行之前的动作；不会补执行。");
-            Commit(_settings with { OneShot = missed with { State = OneShotState.Missed }, Log = ExecutionHistory.Add(_settings.Log, entry) });
+            if (Commit(_settings with { OneShot = missed with { State = OneShotState.Missed } }))
+                CommitHistory(ExecutionHistory.Add(_history, entry));
         }
-        if (decision.Due is { } slot && IsEnabled) Dispatch(slot);
+        if (decision.Due is { } slot && IsEnabled) Dispatch(slot.Action, slot: slot);
         if (!_observing && _dispatch is null && Environment.TickCount64 >= _nextObservation) Observe();
         RefreshPanel();
     }
 
-    private async void Dispatch(Slot slot)
+    private async void Dispatch(ActionKind action, TargetInstance? instance = null, Slot? slot = null)
     {
-        var entry = new ExecutionEntry(Guid.NewGuid(), DateTimeOffset.Now, $"{(slot.IsOneShot ? "一次性" : "固定")}{Caption(slot.Action)}",
-            "正在处理", Pending: true);
-        var start = _settings with { Log = ExecutionHistory.Add(_settings.Log, entry) };
-        start = slot.IsOneShot && start.OneShot is { } shot
-            ? start with { OneShot = shot with { State = OneShotState.Claimed } }
-            : start with { LastFixedSlot = slot.LocalTime };
-        if (!Commit(start)) return;
+        if (_dispatch is not null || _exitRequested || _storageError is not null || (slot is null && _needsObservation)) return;
+        var caption = slot is { } scheduled ? $"{(scheduled.IsOneShot ? "一次性" : "固定")}{Caption(action)}"
+            : instance is { } selected ? $"手动{Caption(action)} PID {selected.Pid}" : $"手动全部{Caption(action)}";
+        var entry = new ExecutionEntry(Guid.NewGuid(), DateTimeOffset.Now, caption, "正在处理", Pending: true);
+        var start = _settings;
+        if (slot is { } due)
+        {
+            start = due.IsOneShot && start.OneShot is { } shot
+                ? start with { OneShot = shot with { State = OneShotState.Claimed } }
+                : start with { LastFixedSlot = due.LocalTime };
+            if (!Commit(start)) return;
+        }
+        if (!CommitHistory(ExecutionHistory.Add(_history, entry))) return;
+        var psSuspendPath = _store.ResolvePsSuspendPath(start);
 
         using var stop = new CancellationTokenSource();
         _dispatch = stop;
+        _dispatchIsScheduled = slot is not null;
+        _observationVersion++;
+        _needsObservation = true;
         RefreshPanel();
         string outcome;
         var completed = false;
         try
         {
-            var result = await _processes.RunAsync(start.Target, start.PsSuspendPath, slot.Action, stop.Token);
+            var result = await Task.Run(() => instance is { } item
+                ? _processes.RunOneAsync(start.Target, psSuspendPath, item, action, stop.Token)
+                : _processes.RunAsync(start.Target, psSuspendPath, action, stop.Token));
             completed = result.Completed;
             outcome = string.Join(Environment.NewLine, result.Details.Prepend(result.Summary));
         }
@@ -146,23 +174,26 @@ internal sealed class MainForm : Form
         }
         finally { _dispatch = null; }
         entry = entry with { Time = DateTimeOffset.Now, Pending = false, Result = outcome };
-        var final = _settings with { Log = ExecutionHistory.Add(_settings.Log, entry) };
-        if (slot.IsOneShot && final.OneShot is { State: OneShotState.Claimed } claimed)
-            final = final with { OneShot = claimed with { State = completed ? OneShotState.Done : OneShotState.Failed } };
-        Commit(final);
+        if (slot is { IsOneShot: true } && _settings.OneShot is { State: OneShotState.Claimed } claimed)
+            Commit(_settings with { OneShot = claimed with { State = completed ? OneShotState.Done : OneShotState.Failed } });
+        CommitHistory(ExecutionHistory.Add(_history, entry));
         _nextObservation = 0;
+        if (IsDisposed) return;
         RefreshPanel();
         if (_exitRequested) Close();
+        else if (!_observing) Observe();
     }
 
     private async void Observe()
     {
         _observing = true;
         var target = _settings.Target;
+        var version = _observationVersion;
         try
         {
             var states = await Task.Run(() => _processes.Observe(target));
-            if (target != _settings.Target || _dispatch is not null || IsDisposed) return;
+            if (version != _observationVersion || IsDisposed) return;
+            _needsObservation = false;
             var running = states.Count(process => process.State == TargetState.Running);
             var sleeping = states.Count(process => ProcessController.IsSuspended(process.State));
             var remaining = states.Count - running - sleeping;
@@ -174,12 +205,16 @@ internal sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            if (!IsDisposed && target == _settings.Target) DisplayStatus("无法确认进程状态", detail: $"进程探测失败：{ex.Message}");
+            if (!IsDisposed && version == _observationVersion)
+            {
+                _needsObservation = false;
+                DisplayStatus("无法确认进程状态", detail: $"进程探测失败：{ex.Message}");
+            }
         }
         finally
         {
             _observing = false;
-            _nextObservation = Environment.TickCount64 + 2_500;
+            _nextObservation = version == _observationVersion ? Environment.TickCount64 + 2_500 : 0;
         }
     }
 
@@ -203,30 +238,47 @@ internal sealed class MainForm : Form
         StartupOption.Enabled = _startupError is null && !_exitRequested;
         var zone = TimeZoneInfo.Local;
         var now = DateTimeOffset.UtcNow;
-        var warning = string.Join("\n", new[] { _storageError, _startupError, _processMessage }.OfType<string>());
-        _dashboard.Render(new DashboardState(_processState, _settings.Target, _observations, IsEnabled,
+        var storageWarning = _storageError is null ? null : $"已停止本次会话的调度和手动操作。请检查程序目录后重启。{_storageError}";
+        var warning = string.Join("\n", new[] { storageWarning, _startupError, _processMessage }.OfType<string>());
+        _dashboard.Render(new DashboardState(_processState, _settings.Target, _observations, IsEnabled, editable && !_needsObservation,
             Schedule.Next(zone, now, ActionKind.Suspend, _settings.OneShot),
             Schedule.Next(zone, now, ActionKind.Resume, _settings.OneShot),
-            _settings.OneShot, _settings.Log, warning));
+            _settings.OneShot, _history, warning));
     }
 
     private bool Commit(Settings next)
     {
+        if (!TryPersist("settings.json", () => _store.SaveSettings(next))) return false;
+        _settings = next;
+        return true;
+    }
+
+    private bool CommitHistory(ExecutionEntry[] next)
+    {
+        if (!TryPersist("execution.log", () => _store.SaveHistory(next))) return false;
+        _history = next;
+        return true;
+    }
+
+    private bool TryPersist(string file, Action save)
+    {
         if (_storageError is not null) return false;
-        try { _store.Save(next); _settings = next; return true; }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        try { save(); return true; }
+        catch (Exception ex) when (IsStorageFailure(ex))
         {
-            _storageError = $"未能保存设置，已停止本次会话的调度。{ex.Message}";
+            _storageError = $"无法写入程序目录中的 {file}。{ex.Message}";
             _dispatch?.Cancel();
             if (Visible) RefreshPanel();
             return false;
         }
     }
 
+    private static bool IsStorageFailure(Exception ex) => ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException or SecurityException;
+
     private void ChangeEnabled()
     {
         if (_changing) return;
-        if (!EnabledOption.Checked) _dispatch?.Cancel();
+        if (!EnabledOption.Checked && _dispatchIsScheduled) _dispatch?.Cancel();
         Commit(_settings with { Enabled = EnabledOption.Checked });
         MarkOnline();
         RefreshPanel();
@@ -267,10 +319,12 @@ internal sealed class MainForm : Form
 
     private void EditTarget()
     {
-        var updated = PanelDialogs.Target(this, _settings);
+        var updated = PanelDialogs.Target(this, _settings, _store);
         if (updated is null || _dispatch is not null || _exitRequested) return;
         if (Commit(_settings with { Target = updated.Value.Target, PsSuspendPath = updated.Value.Path }))
         {
+            _observationVersion++;
+            _needsObservation = true;
             DisplayStatus("正在读取");
             _nextObservation = 0;
         }

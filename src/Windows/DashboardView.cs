@@ -3,7 +3,7 @@ using WHScheduler.Core;
 
 namespace WHScheduler.Windows;
 
-internal sealed record DashboardState(string ProcessState, string Target, IReadOnlyList<TargetObservation> Processes, bool Enabled,
+internal sealed record DashboardState(string ProcessState, string Target, IReadOnlyList<TargetObservation> Processes, bool Enabled, bool ManualAvailable,
     Slot? Suspend, Slot? Resume, OneShot? Once, ExecutionEntry[] Log, string? Warning);
 
 internal sealed class DashboardView : UserControl
@@ -18,7 +18,9 @@ internal sealed class DashboardView : UserControl
     private static readonly Color Paper = SystemInformation.HighContrast ? SystemColors.Window : Color.White;
     private readonly List<(Control Control, Rectangle Bounds, int TextSize, FontStyle Style)> _placements = [];
     private Dictionary<(int, FontStyle), Font> _fonts = [];
-    private readonly DataGridView _processList = Grid("process-list", ScrollBars.None);
+    private readonly (Label Pid, Label Image, Button Suspend, Button Resume)[] _processRows = new (Label, Label, Button, Button)[PageSize];
+    private readonly Button _suspendAll = Button("process-all-suspend", "全部挂起");
+    private readonly Button _resumeAll = Button("process-all-resume", "全部恢复");
     private readonly DataGridView _history = Grid("execution-grid", ScrollBars.Vertical);
     private readonly Label _state, _target, _pageLabel, _planHint, _suspendTime, _resumeTime, _suspendSource, _resumeSource, _once;
     private readonly Button _previous = Button("pid-previous", "‹", "上一页 PID");
@@ -29,7 +31,10 @@ internal sealed class DashboardView : UserControl
     private string? _lastTarget;
     private int _page;
     private bool _ready;
+    private bool _manualAvailable;
     private double _scale;
+
+    internal event Action<TargetInstance?, ActionKind>? ProcessActionRequested;
 
     internal CheckBox EnabledOption { get; } = new() { Text = "启用计划", UseVisualStyleBackColor = true };
     internal CheckBox StartupOption { get; } = new() { Text = "登录后自启", UseVisualStyleBackColor = true };
@@ -47,12 +52,31 @@ internal sealed class DashboardView : UserControl
         Place(this, StartupOption, 650, 25, 136, 28, 14);
 
         var status = Card("process-card", 18, 76, 378, 194);
-        LabelAt(status, "process-title", "当前状态", 14, 10, 128, 26, 16, bold: true);
+        LabelAt(status, "process-title", "当前状态", 14, 10, 69, 26, 16, bold: true);
+        Place(status, _suspendAll, 87, 10, 77, 26, 13);
+        Place(status, _resumeAll, 170, 10, 77, 26, 13);
+        _suspendAll.Click += (_, _) => ProcessActionRequested?.Invoke(null, ActionKind.Suspend);
+        _resumeAll.Click += (_, _) => ProcessActionRequested?.Invoke(null, ActionKind.Resume);
         Place(status, TargetButton, 0, 10, 364, 26, 13); // Right edge; width is measured from the caption.
         _state = LabelAt(status, "process-state", "正在读取", 14, 40, 350, 27, 18, bold: true, color: Accent);
-        _processList.Columns.Add(Column("pid", "PID"));
-        _processList.Columns.Add(Column("name", "Name", fill: true));
-        Place(status, _processList, 14, 72, 350, 89, 13);
+        var list = new Panel { Name = "process-list" };
+        Place(status, list, 14, 72, 350, 89);
+        LabelAt(list, "process-pid-header", "PID", 4, 0, 66, 18, 13, bold: true);
+        LabelAt(list, "process-name-header", "Name", 72, 0, 159, 18, 13, bold: true);
+        LabelAt(list, "process-action-header", "操作", 236, 0, 114, 18, 13, bold: true);
+        for (var i = 0; i < PageSize; i++)
+        {
+            var y = 18 + i * 23;
+            var pid = LabelAt(list, $"process-pid-{i}", "", 4, y, 66, 22, 13);
+            var image = LabelAt(list, $"process-name-{i}", "", 72, y, 159, 22, 13, ellipsis: true);
+            var suspend = Button($"process-suspend-{i}", "挂起");
+            var resume = Button($"process-resume-{i}", "恢复");
+            Place(list, suspend, 236, y, 53, 22, 12);
+            Place(list, resume, 295, y, 55, 22, 12);
+            suspend.Click += (_, _) => RequestRow(suspend, ActionKind.Suspend);
+            resume.Click += (_, _) => RequestRow(resume, ActionKind.Resume);
+            _processRows[i] = (pid, image, suspend, resume);
+        }
         _target = LabelAt(status, "target-value", "", 14, 165, 215, 24, 12, color: Muted, ellipsis: true);
         Place(status, _previous, 237, 164, 28, 24, 16);
         _pageLabel = LabelAt(status, "pid-page", "", 267, 164, 67, 24, 12, color: Muted);
@@ -104,8 +128,9 @@ internal sealed class DashboardView : UserControl
     internal void Render(DashboardState state)
     {
         _state.Text = state.ProcessState;
-        if (_lastTarget != state.Target || !_processes.SequenceEqual(state.Processes))
+        if (_manualAvailable != state.ManualAvailable || _lastTarget != state.Target || !_processes.SequenceEqual(state.Processes))
         {
+            _manualAvailable = state.ManualAvailable;
             if (_lastTarget != state.Target) _page = 0;
             _lastTarget = state.Target;
             _target.Text = $"目标：{state.Target}";
@@ -183,9 +208,7 @@ internal sealed class DashboardView : UserControl
             RightButton(TargetButton, Px(364), 10, 26);
             RightButton(CancelButton, Px(754), 10, 27);
             RightButton(EditButton, CancelButton.Left - Px(8), 10, 27);
-            ConfigureGrid(_processList, Px(22), Px(21));
             ConfigureGrid(_history, Px(24), Px(24));
-            _processList.Columns[0].Width = Px(76);
             _history.Columns[0].Width = Px(156);
             _history.Columns[1].Width = Px(100);
             RenderHistory();
@@ -201,16 +224,34 @@ internal sealed class DashboardView : UserControl
     {
         var pages = (_processes.Count + PageSize - 1) / PageSize;
         _page = Math.Clamp(_page, 0, Math.Max(0, pages - 1));
-        _processList.Rows.Clear();
-        foreach (var process in _processes.Skip(_page * PageSize).Take(PageSize))
+        for (var i = 0; i < _processRows.Length; i++)
         {
-            var row = _processList.Rows[_processList.Rows.Add(process.Pid.ToString(CultureInfo.InvariantCulture), process.Name)];
-            row.Cells[1].ToolTipText = process.Name;
+            var (pid, image, suspend, resume) = _processRows[i];
+            var index = _page * PageSize + i;
+            var process = index < _processes.Count ? _processes[index] : (TargetObservation?)null;
+            pid.Text = process?.Pid.ToString(CultureInfo.InvariantCulture) ?? "";
+            image.Text = process?.Name ?? "";
+            suspend.Visible = resume.Visible = process is not null;
+            PrepareButton(suspend, process, ActionKind.Suspend);
+            PrepareButton(resume, process, ActionKind.Resume);
         }
-        _processList.ClearSelection();
+        _suspendAll.Enabled = _manualAvailable && _processes.Any(process => ProcessController.CanInvoke(process.State, ActionKind.Suspend));
+        _resumeAll.Enabled = _manualAvailable && _processes.Any(process => ProcessController.CanInvoke(process.State, ActionKind.Resume));
         _pageLabel.Text = pages == 0 ? "0 / 0" : $"{_page + 1} / {pages}";
         _previous.Enabled = _page > 0;
         _next.Enabled = _page + 1 < pages;
+    }
+
+    private void PrepareButton(Button button, TargetObservation? process, ActionKind action)
+    {
+        button.Enabled = _manualAvailable && process is { Instance: not null } observed && ProcessController.CanInvoke(observed.State, action);
+        button.Tag = process?.Instance;
+        button.AccessibleName = process is { } row ? $"{button.Text} {row.Name}，PID {row.Pid}" : button.Text;
+    }
+
+    private void RequestRow(Button button, ActionKind action)
+    {
+        if (button.Enabled && button.Tag is TargetInstance instance) ProcessActionRequested?.Invoke(instance, action);
     }
 
     private void RenderHistory()

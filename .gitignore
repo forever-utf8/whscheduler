@@ -9,3 +9,7 @@ obj/
 artifacts/
 artifacts-*/
 whscheduler-layout-preview/
+settings.json
+settings.json.tmp
+execution.log
+execution.log.tmp

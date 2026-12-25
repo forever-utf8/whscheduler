@@ -140,30 +140,45 @@ internal static class PanelDialogs
         }
     }
 
-    public static (string Target, string Path)? Target(Form owner, Settings settings)
+    internal static OpenFileDialog CreatePsSuspendPicker(PortableStore store, Settings settings)
+    {
+        var bundledFolder = Path.Combine(store.DirectoryPath, "bin");
+        var selectedFolder = Path.GetDirectoryName(store.ResolvePsSuspendPath(settings));
+        return new OpenFileDialog
+        {
+            Filter = "PsSuspend (*.exe)|*.exe",
+            Title = "选择微软 Sysinternals PsSuspend",
+            InitialDirectory = selectedFolder is not null && Directory.Exists(selectedFolder) ? selectedFolder
+                : Directory.Exists(bundledFolder) ? bundledFolder : store.DirectoryPath,
+            RestoreDirectory = true
+        };
+    }
+
+    public static (string Target, string? Path)? Target(Form owner, Settings settings, PortableStore store)
     {
         using var form = Dialog(owner, "进程设置", 410);
         var target = new TextBox { Width = 365, Text = settings.Target };
-        var path = new TextBox { Width = 288, Text = settings.PsSuspendPath };
+        var path = new TextBox { Width = 288, Text = settings.PsSuspendPath ?? "", PlaceholderText = @"默认：bin\pssuspend.exe" };
         var browse = new Button { Text = "浏览…", AutoSize = true };
         browse.Click += (_, _) =>
         {
-            using var file = new OpenFileDialog { Filter = "PsSuspend (*.exe)|*.exe", Title = "选择微软 Sysinternals PsSuspend" };
+            using var file = CreatePsSuspendPicker(store, settings);
             if (file.ShowDialog(form) == DialogResult.OK) path.Text = file.FileName;
         };
         var save = new Button { Text = "保存", AutoSize = true };
-        (string, string)? selected = null;
+        (string, string?)? selected = null;
         save.Click += (_, _) =>
         {
             var name = target.Text.Trim();
+            var executable = path.Text.Trim();
             if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name = name[..^4];
-            if (!SettingsStore.IsTargetName(name) || !Path.IsPathFullyQualified(path.Text.Trim()) ||
-                !path.Text.Trim().EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            if (!PortableStore.IsTargetName(name) || (executable.Length > 0 &&
+                (!Path.IsPathFullyQualified(executable) || !executable.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))))
             {
-                MessageBox.Show(form, "请输入有效的进程名和 PsSuspend 可执行文件的绝对路径。", "不能保存进程设置");
+                MessageBox.Show(form, "请输入有效的进程名；PsSuspend 请留空使用内置版本，或输入可执行文件的绝对路径。", "不能保存进程设置");
                 return;
             }
-            selected = (name, path.Text.Trim());
+            selected = (name, executable.Length == 0 ? null : executable);
             form.DialogResult = DialogResult.OK;
         };
         var layout = Layout(form);

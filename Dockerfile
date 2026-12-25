@@ -6,12 +6,14 @@ COPY src/ ./src/
 COPY validation/ ./validation/
 COPY tools/ ./tools/
 COPY README.md ./
+COPY bin/pssuspend.exe ./bin/pssuspend.exe
 
 FROM source AS package
 RUN dotnet publish src/Windows/Windows.csproj -c Release -r win-x64 --self-contained false -o /work/app \
  && dotnet publish validation/Win11Smoke/Win11Smoke.csproj -c Release -r win-x64 --self-contained false -o /work/smoke \
  && cp README.md /work/app/README.md \
- && mkdir -p /artifacts \
+ && mkdir -p /work/app/bin /artifacts \
+ && cp bin/pssuspend.exe /work/app/bin/pssuspend.exe \
  && dotnet run --file tools/ZipArtifacts.cs -- /work/app /artifacts/whscheduler-win-x64.zip \
  && dotnet run --file tools/ZipArtifacts.cs -- /work/smoke /artifacts/whscheduler-win11-smoke-x64.zip \
  && dotnet run --file tools/CheckArtifacts.cs -- /artifacts

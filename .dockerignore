@@ -5,7 +5,14 @@
 *.pfx
 **/obj
 **/bin
+!bin/
+bin/*
+!bin/pssuspend.exe
 **/*.user
 artifacts
 artifacts-*
 whscheduler-layout-preview
+**/settings.json
+**/settings.json.tmp
+**/execution.log
+**/execution.log.tmp

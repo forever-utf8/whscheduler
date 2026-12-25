@@ -1,4 +1,5 @@
 using System.Security.Principal;
+using WHScheduler.Core;
 
 namespace WHScheduler.Windows;
 
@@ -17,7 +18,7 @@ internal static class Program
         }
         try
         {
-            using var window = new MainForm(new SettingsStore());
+            using var window = new MainForm(new PortableStore());
             _ = window.Handle;
             using var context = new ApplicationContext(window);
             if (!args.Contains("--tray")) window.Show();

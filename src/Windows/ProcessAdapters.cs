@@ -9,10 +9,10 @@ namespace WHScheduler.Windows;
 
 public sealed class WindowsTargetCatalog : ITargetCatalog
 {
-    public IReadOnlyList<TargetMatch> Find(string target)
+    public IReadOnlyList<int> Find(string target)
     {
         var processes = Process.GetProcessesByName(target);
-        try { return [.. processes.Select(process => new TargetMatch(process.Id, process.ProcessName)).OrderBy(match => match.Pid)]; }
+        try { return [.. processes.Select(process => process.Id).Order()]; }
         finally { foreach (var process in processes) process.Dispose(); }
     }
 
@@ -22,6 +22,8 @@ public sealed class WindowsTargetCatalog : ITargetCatalog
     {
         private readonly int _pid;
         private readonly SafeFileHandle _handle;
+        public string ImageName { get; }
+        public long CreationTime { get; }
 
         public WindowsTargetProcess(int pid, string target)
         {
@@ -30,8 +32,12 @@ public sealed class WindowsTargetCatalog : ITargetCatalog
             try
             {
                 if (_handle.IsInvalid) throw new Win32Exception(Marshal.GetLastPInvokeError());
-                if (!string.Equals(ReadImageName(_handle), target, StringComparison.OrdinalIgnoreCase))
+                ImageName = ReadImageName(_handle);
+                if (!string.Equals(Path.GetFileNameWithoutExtension(ImageName), target, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("进程名称不再匹配，已跳过。");
+                if (Native.GetProcessTimes(_handle, out var created, out _, out _, out _) == 0)
+                    throw new Win32Exception(Marshal.GetLastPInvokeError());
+                CreationTime = created;
             }
             catch { _handle.Dispose(); throw; }
         }
@@ -66,6 +72,44 @@ public sealed class WindowsTargetCatalog : ITargetCatalog
             catch (InvalidOperationException) when (!IsAlive()) { return TargetState.Gone; }
         }
 
+        public async Task<string?> MinimizeWindowsAsync(CancellationToken stop)
+        {
+            stop.ThrowIfCancellationRequested();
+            if (!IsAlive()) return null;
+            var pending = new List<nint>();
+            if (Native.EnumWindows((window, _) =>
+                {
+                    if (IsTargetWindow(window)) pending.Add(window);
+                    return 1;
+                }, 0) == 0)
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
+
+            foreach (var window in pending)
+            {
+                stop.ThrowIfCancellationRequested();
+                if (!IsAlive()) return null;
+                if (IsTargetWindow(window)) Native.ShowWindowAsync(window, Native.ShowMinNoActive);
+            }
+
+            // A queued request is not confirmation; give the target UI thread a bounded chance to process it.
+            var start = Stopwatch.GetTimestamp();
+            var timeout = TimeSpan.FromMilliseconds(500);
+            while (true)
+            {
+                stop.ThrowIfCancellationRequested();
+                pending.RemoveAll(window => !IsTargetWindow(window));
+                if (pending.Count == 0 || !IsAlive()) return null;
+                var remaining = timeout - Stopwatch.GetElapsedTime(start);
+                if (remaining <= TimeSpan.Zero) return $"仍有 {pending.Count} 个可见窗口未最小化，按计划继续挂起。";
+                await Task.Delay(remaining < TimeSpan.FromMilliseconds(25) ? remaining : TimeSpan.FromMilliseconds(25), stop);
+            }
+        }
+
+        private bool IsTargetWindow(nint window) =>
+            Native.GetWindowThreadProcessId(window, out var pid) != 0 && pid == (uint)_pid &&
+            Native.IsWindowVisible(window) != 0 && Native.IsIconic(window) == 0 &&
+            (Native.DwmGetWindowAttribute(window, Native.DwmwaCloaked, out var cloaked, sizeof(uint)) < 0 || cloaked == 0);
+
         public void Dispose() => _handle.Dispose();
 
         private static int[] ThreadIds(Process process)
@@ -95,7 +139,7 @@ public sealed class WindowsTargetCatalog : ITargetCatalog
                 if (Native.QueryFullProcessImageName(process, 0, pointer, ref size) == 0)
                     throw new Win32Exception(Marshal.GetLastPInvokeError());
             }
-            return Path.GetFileNameWithoutExtension(new string(buffer, 0, size));
+            return Path.GetFileName(new string(buffer, 0, size));
         }
     }
 }
@@ -105,9 +149,28 @@ internal static partial class Native
     internal const uint QueryProcess = 0x1000, Synchronize = 0x0010_0000, QueryThread = 0x0800;
     // THREADINFOCLASS value used on Win11. A failed read is not inferred from thread wait reasons.
     internal const int ThreadSuspendCount = 35;
+    internal const int ShowMinNoActive = 7, DwmwaCloaked = 14;
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    internal delegate int WindowVisitor(nint window, nint data);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    internal static partial int EnumWindows(WindowVisitor visitor, nint data);
+    [LibraryImport("user32.dll")]
+    internal static partial uint GetWindowThreadProcessId(nint window, out uint processId);
+    [LibraryImport("user32.dll")]
+    internal static partial int IsWindowVisible(nint window);
+    [LibraryImport("user32.dll")]
+    internal static partial int IsIconic(nint window);
+    [LibraryImport("user32.dll")]
+    internal static partial int ShowWindowAsync(nint window, int command);
+    [LibraryImport("dwmapi.dll")]
+    internal static partial int DwmGetWindowAttribute(nint window, int attribute, out uint value, uint size);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     internal static partial SafeFileHandle OpenProcess(uint access, int inherit, int pid);
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    internal static partial int GetProcessTimes(SafeFileHandle handle, out long created, out long exited, out long kernel, out long user);
     [LibraryImport("kernel32.dll", SetLastError = true)]
     internal static partial SafeFileHandle OpenThread(uint access, int inherit, int id);
     [LibraryImport("kernel32.dll", SetLastError = true)]
@@ -122,9 +185,12 @@ internal static partial class Native
 
 public sealed class PsSuspendCommand : IProcessCommand
 {
+    public string? CheckAvailability(string path) => Path.IsPathFullyQualified(path) && File.Exists(path)
+        ? null : "找不到 PsSuspend，请在设置中选择官方可执行文件。";
+
     public async Task<CommandResult> InvokeAsync(string path, int pid, ActionKind action)
     {
-        if (!Path.IsPathFullyQualified(path) || !File.Exists(path)) return new(false, "找不到 PsSuspend，请在设置中选择官方可执行文件。");
+        if (CheckAvailability(path) is { } unavailable) return new(false, unavailable);
         var info = new ProcessStartInfo(path)
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,

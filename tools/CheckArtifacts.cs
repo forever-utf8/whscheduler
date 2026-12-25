@@ -4,7 +4,7 @@ using System.Text.Json;
 
 CheckPackage("whscheduler-win-x64.zip", "WHScheduler");
 CheckPackage("whscheduler-win11-smoke-x64.zip", "Win11Smoke");
-Console.WriteLine("Verified both ZIPs: win-x64 apphost, .NET 9 Windows Desktop framework reference, readable entries.");
+Console.WriteLine("Verified both ZIPs: win-x64 apphost, .NET 9 Windows Desktop framework reference, no runtime data, and the supplied PsSuspend only in the app package.");
 
 void CheckPackage(string filename, string program)
 {
@@ -29,8 +29,22 @@ void CheckPackage(string filename, string program)
         !frameworks.Any(item => item.GetProperty("name").GetString() == "Microsoft.WindowsDesktop.App" &&
             item.GetProperty("version").GetString()!.StartsWith("9.0.", StringComparison.Ordinal)) || archive.GetEntry("coreclr.dll") is not null)
         throw new InvalidDataException("Expected an external .NET 9 Windows Desktop Runtime");
+    const string helper = "bin/pssuspend.exe";
+    var helperEntry = archive.GetEntry(helper);
+    if (program == "WHScheduler")
+    {
+        using var bundled = (helperEntry ?? throw new InvalidDataException($"Missing {helper}")).Open();
+        using var bytes = new MemoryStream();
+        bundled.CopyTo(bytes);
+        if (!bytes.ToArray().AsSpan().SequenceEqual(File.ReadAllBytes(helper)))
+            throw new InvalidDataException($"Bundled {helper} differs from the supplied binary.");
+    }
+    else if (helperEntry is not null)
+        throw new InvalidDataException("The smoke package need not include PsSuspend.");
     foreach (var entry in archive.Entries)
     {
+        if (entry.Name is "settings.json" or "settings.json.tmp" or "execution.log" or "execution.log.tmp")
+            throw new InvalidDataException($"Unexpected runtime data: {entry.FullName}");
         using var content = entry.Open();
         content.CopyTo(Stream.Null);
     }
