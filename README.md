@@ -1,58 +1,41 @@
 # WHScheduler
 
-Win11 x64 托盘工具。它不负责启动目标程序，只在手动操作时或按 Windows 本地时间的计划调用官方 PsSuspend 挂起或恢复已经存在的进程。
+WHScheduler 是面向**文华财经赢顺云（文华 6）**的 Windows 11 x64 托盘工具。期货公司盘后停机维护交易前置时，文华 6 客户端可能被剔除登录。WHScheduler 会在相应的盘后时段、前置停机前挂起已运行的客户端，让进程暂停执行并保留内存中的登录状态，再在早盘或夜盘前按计划恢复进程。
 
-## 安装与使用
+挂起只保留客户端的本地状态，**不能维持网络连接或保证服务端会话仍然有效**。恢复后若客户端提示重新登录，请照常登录。挂起期间客户端不会处理行情和交易，请勿在需要客户端持续运行时使用。
 
-1. 使用微软 **.NET 9 Desktop Runtime x64**（不是普通的 .NET Runtime）；如已安装，无需再装 .NET 8。微软已结束对 .NET 9 的官方支持。
-2. 解压 `whscheduler-win-x64.zip` 到**可写目录**。默认使用随本地安装包提供的 `bin\pssuspend.exe`，路径相对于 `WHScheduler.exe`。请先按 [微软 Sysinternals](https://learn.microsoft.com/sysinternals/downloads/pssuspend) 的提示接受许可；工具不会代你接受。也可在「进程设置」填入自定义绝对路径，清空该字段可恢复默认。「浏览」从当前正在使用的 PsSuspend 所在目录打开；该目录不存在时，回到程序旁的 `bin`，若 `bin` 也不存在则打开程序目录。
-3. 打开 `WHScheduler.exe`。默认目标为 `mytrader_whsp`，默认**不启用计划**。确认目标和权限后再勾选「启用计划」。配置及计划状态保存到程序同目录的 `settings.json`，执行记录单独保存到 `execution.log`。新版不读取、迁移或删除 `%LOCALAPPDATA%\WHScheduler` 的旧文件，升级后需要重新设置。
-4. 「登录后自启」是可选功能，通过当前用户注册表在登录时从托盘启动，不会改变「启用计划」。关闭面板会缩到托盘；从托盘选择「退出并停止调度」才真正退出。移动或删除程序前先取消自启；移动后若仍需要自启，请重新勾选。工具不会绕过 UAC；如果目标权限较高，自启实例可能不能操作它，此时应检查执行记录及使用账户。
-5. 双列仪表板的窗口和各栏高度固定。「当前状态」按 PID 顺序显示 PID 和 Windows 查询到的实际 `.exe` 文件名；无法读取时显示 `—`，进程较多时用栏内翻页按钮。只有底部「执行记录」可纵向滚动，按时间、动作、结果展示最近 200 条，重启后仍保留。
-6. 「当前状态」标题旁可以全部挂起／恢复，每行也可单独操作。「启用计划」关闭时仍可手动操作；手动和计划任务不会同时执行。仅运行的进程可以挂起，仅单层挂起的进程可以恢复。运行与挂起的进程同时存在时，两个批量按钮都可用；它们只操作各自符合条件的 PID。手动结果也写入执行记录。
+## 界面示例
 
-移动前请先退出程序，将整个目录一起移动即可保留配置和历史（自定义 PsSuspend 绝对路径不会随目录重定位）。`execution.log` 为 UTF-8 文本，每行一条 JSON 记录，最新在前，最多保留 200 条。首次写入时才创建对应文件；写入用同目录临时文件替换，不在其他目录保存副本。读写失败时，面板提示出错的文件并停用本次会话的调度及手动操作，不回退到用户数据目录。
+![WHScheduler 主界面：进程状态、固定周计划、下一次计划和执行记录](https://github.com/user-attachments/assets/502ce5fa-aab9-45b8-bee7-e7c3afaa5ee5)
 
-| 星期 | 本地时间 | 动作 |
+## 依赖
+
+- **.NET 10 Desktop Runtime x64**：不随程序包附带。可以从 [微软下载页](https://dotnet.microsoft.com/download/dotnet/10.0) 安装 Windows Desktop Runtime 的 x64 版本（不是普通的 .NET Runtime），也可以在首次启动提示缺少运行时时，按系统指引下载安装。
+- **PsSuspend**：请从 [微软 Sysinternals 官方页面](https://learn.microsoft.com/sysinternals/downloads/pssuspend) 下载 [PsTools.zip](https://download.sysinternals.com/files/PSTools.zip)。解压后，将 `pssuspend.exe` 放到 `WHScheduler.exe` 同目录的 `bin` 文件夹（没有就新建），或在「进程设置」中指定它的绝对路径。路径留空时使用 `bin\pssuspend.exe`；当前路径找不到文件时，进程设置会显示「微软官方下载」。首次使用请按微软提示接受许可。
+
+## 快速上手
+
+1. 将 `whscheduler-win-x64.zip` 解压到可写目录，打开 `WHScheduler.exe`。工具只操作已启动的进程，不会代为启动文华 6。
+2. 在「进程设置」核对目标进程名。默认是 `mytrader_whsp`（对应 `mytrader_whsp.exe`）。面板支持批量和按 PID 手动挂起或恢复。
+3. 确认固定时段适合你的期货公司后，勾选「启用计划」（首次启动默认关闭）。也可安排或取消一条未来的一次性计划。「登录后自启」可单独开启。关闭面板会缩到托盘；关机、休眠、退出程序或关闭计划导致错过的任务，之后不会补执行。
+
+固定周计划使用 **Windows 本地时间**，不随期货公司维护时间或节假日自动调整：
+
+| 星期 | 时间 | 操作 |
 | --- | --- | --- |
 | 周二至周六 | 02:31 | 挂起 |
 | 周一至周五 | 08:31 | 恢复 |
 | 周一至周五 | 15:31 | 挂起 |
 | 周一至周五 | 20:31 | 恢复 |
 
-从「下一次计划」右上角可安排或取消一次性计划。日期框可直接输入，也可点框内箭头打开日历。日期只接受 `YYYY-MM-DD` 或 `YYYYMMDD`（如 `2026-12-29` 或 `20261229`）；时间只接受 `HHMM` 或 `HH:MM`（如 `0831` 或 `08:31`），也可从列表选择。格式有误时，离开该输入框或点击保存会在对应字段旁显示气泡。保存时统一为 `yyyy-MM-dd HH:mm`。同一分钟已有固定计划时，动作相同或相反都不能保存。已错过的计划不补执行：包括关机、休眠、程序退出，或开关未开启。计划在调用外部命令前记账，所以中途退出也不会重放；时钟向后调整时，不重复执行早于或等于最近已处理的固定时点。结果为「无需执行」时，没有再次调用 PsSuspend。
+配置保存在 `WHScheduler.exe` 同目录的 `settings.json`，最近 200 条执行记录单独保存在 `execution.log`。退出程序后移动整个目录即可保留这两个文件；自定义 PsSuspend 绝对路径不会随目录移动。程序不读取旧版 `%LOCALAPPDATA%` 中的数据。
 
-批量手动操作和定时任务先匹配配置中的进程名，再逐 PID 操作。单行按钮直接打开该 PID，复核进程名和创建时间，避免操作已更换的进程实例。工具逐 PID 读取 Win11 线程挂起计数，确认动作必要才调用 `pssuspend.exe PID` 或 `pssuspend.exe -r PID`，之后复核。状态未知、同 PID 内线程状态混合、或者恢复目标有多层挂起时，跳过并报告，不盲目循环。读取计数依赖 Win11 的原生查询，若权限或系统不支持则不会猜测。外部程序并发修改进程状态时，检查和外部命令之间仍可能有竞态；不要同时用其他工具操作同一目标。
+## 构建
 
-挂起前，工具只对这个 PID 在当前桌面上可见、尚未最小化的顶层窗口发出最小化请求，最多等约半秒确认。没有窗口或窗口已最小化时无需等待；若仍有窗口未确认最小化，则写入执行记录并继续挂起。恢复仅恢复进程，不主动弹出窗口。
-
-## WSL 容器编译
-
-每次先从本地同步源码到 `wsl:~/dev/whscheduler`（排除 `.git`、密钥、本地数据和产物，包括 `settings.json`、`execution.log` 和对应临时文件）。另将获准在本地使用的官方 PsSuspend 原件放到项目 `bin/pssuspend.exe` 并同步该文件；二进制不提交 Git。再在该目录执行：
+在 Linux（含 WSL）中使用 Podman 容器交叉构建 Win11 x64。容器使用 .NET 10 SDK，宿主无需安装 .NET SDK。构建前，将获准使用的官方 PsSuspend 原件放到仓库根目录的 `bin/pssuspend.exe`（该二进制不提交 Git），再执行：
 
 ```sh
-# 只交叉编译与打包，不运行验收场景
-podman build --pull=always --target compile-output --output type=local,dest=artifacts-compile .
-# 最终构建，运行容器验收，只导出产物
 podman build --pull=always --output type=local,dest=artifacts .
 ```
 
-宿主只运行 Podman，不需要 `dotnet`，不会在宿主安装 SDK、运行时或 NuGet 包。SDK 10 在容器内编译，发布目标为 framework-dependent .NET 9 / Win11 x64。最终输出两个 ZIP、可重复的 `whscheduler-scenarios.json` 和 `SHA256SUMS`。
-
-## Win11 验收
-
-先按微软指引接受 PsSuspend 许可，再解压 `whscheduler-win11-smoke-x64.zip` 并从 PowerShell 运行：
-
-```powershell
-.\Win11Smoke.exe 'C:\WHScheduler\bin\pssuspend.exe'
-```
-
-另外可以用模拟数据生成仪表板截图 `dashboard.png`、一次性计划弹窗截图 `one-shot-dialog.png` 和 `layout-smoke.json`，不读取主程序设置、不调用 PsSuspend：
-
-```powershell
-.\Win11Smoke.exe --layout .\whscheduler-layout-preview
-```
-
-布局验收检查状态与周计划等高、计划与日志等宽、PID 翻页、手动按钮状态和按 PID 触发、日志滚动、历史记录恢复，以及一次性计划弹窗的完整标签和共用边框。建议在常用显示缩放下运行，再在主面板人工检查：用日期框内箭头选日期、用时间列表选时间；分别输入 `2026/12/29` 和 `8:31` 后按 Tab 或保存，应见对应气泡而非格式错误弹窗；改为允许的格式后，原气泡应消失。
-
-验收只操作自己创建的两个随机命名的子进程：一个无界面，另一个有两个窗口。它确认调用 PsSuspend 前两个窗口已经最小化、恢复后没有弹出，并在结束后清理子进程，输出 `whscheduler-win11-smoke.json`。正常退出码为 0；失败时为非零。验收不读生产配置，不控制交易程序。主面板另做人工验收：首次启动开关为关闭，切换后重启能保留；窗口不可拉伸，关闭后可从托盘重新打开；自启开关只影响当前用户；在开关关闭时安排近期的一次性动作，到点后应显示已错过。开启开关做人工动作验收前，务必在进程设置切换到无害的测试进程。
+`artifacts/` 会包含主程序 ZIP、Win11 验收 ZIP、容器场景报告和 `SHA256SUMS`。Windows 实机验收步骤见 [Win11 验收指南](https://github.com/forever-utf8/whscheduler/blob/main/docs/win11-smoke.md)。

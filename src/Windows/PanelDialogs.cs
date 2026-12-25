@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using WHScheduler.Core;
 
@@ -156,38 +158,89 @@ internal static class PanelDialogs
 
     public static (string Target, string? Path)? Target(Form owner, Settings settings, PortableStore store)
     {
+        const string downloadUrl = "https://learn.microsoft.com/sysinternals/downloads/pssuspend";
+        const string downloadHelp = "未检测到PsSuspend.exe程序（进程挂起/恢复的执行程序），去微软官方下载。";
         using var form = Dialog(owner, "进程设置", 410);
+        using var downloadTip = new ToolTip();
         var target = new TextBox { Width = 365, Text = settings.Target };
-        var path = new TextBox { Width = 288, Text = settings.PsSuspendPath ?? "", PlaceholderText = @"默认：bin\pssuspend.exe" };
-        var browse = new Button { Text = "浏览…", AutoSize = true };
+        var path = new TextBox
+        {
+            Name = "pssuspend-path", Width = 288, Text = settings.PsSuspendPath ?? "", PlaceholderText = @"默认：bin\pssuspend.exe"
+        };
+        var browse = new Button { Name = "pssuspend-browse", Text = "浏览…", AutoSize = true };
         browse.Click += (_, _) =>
         {
             using var file = CreatePsSuspendPicker(store, settings);
             if (file.ShowDialog(form) == DialogResult.OK) path.Text = file.FileName;
         };
-        var save = new Button { Text = "保存", AutoSize = true };
+        var download = new Button
+        {
+            Name = "pssuspend-download", Text = "微软官方下载", AutoSize = true,
+            Anchor = AnchorStyles.Right, AccessibleDescription = downloadHelp
+        };
+        downloadTip.SetToolTip(download, downloadHelp);
+        download.Click += (_, _) =>
+        {
+            try { using var browser = Process.Start(new ProcessStartInfo(downloadUrl) { UseShellExecute = true }); }
+            catch (Exception error) when (error is Win32Exception or InvalidOperationException)
+            {
+                MessageBox.Show(form, $"无法打开浏览器，请手动访问：\n{downloadUrl}", "无法打开下载页面");
+            }
+        };
+        path.TextChanged += (_, _) => UpdateDownloadVisibility();
+        form.Activated += (_, _) => UpdateDownloadVisibility();
+        UpdateDownloadVisibility();
+
+        var save = new Button { Name = "target-save", Text = "保存", AutoSize = true, Anchor = AnchorStyles.Left };
+        var cancel = new Button
+        {
+            Name = "target-cancel", Text = "取消", AutoSize = true, Anchor = AnchorStyles.Left, DialogResult = DialogResult.Cancel
+        };
         (string, string?)? selected = null;
         save.Click += (_, _) =>
         {
             var name = target.Text.Trim();
             var executable = path.Text.Trim();
             if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name = name[..^4];
-            if (!PortableStore.IsTargetName(name) || (executable.Length > 0 &&
-                (!Path.IsPathFullyQualified(executable) || !executable.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))))
+            if (!PortableStore.IsTargetName(name) || (executable.Length > 0 && !IsAbsoluteExecutablePath(executable)))
             {
-                MessageBox.Show(form, "请输入有效的进程名；PsSuspend 请留空使用内置版本，或输入可执行文件的绝对路径。", "不能保存进程设置");
+                MessageBox.Show(form, @"请输入有效的进程名；PsSuspend 请留空使用默认路径 bin\pssuspend.exe，或输入可执行文件的绝对路径。", "不能保存进程设置");
                 return;
             }
             selected = (name, executable.Length == 0 ? null : executable);
             form.DialogResult = DialogResult.OK;
         };
+        form.AcceptButton = save;
+        form.CancelButton = cancel;
         var layout = Layout(form);
         layout.Controls.Add(new Label { Text = "目标进程名（不含路径）：", AutoSize = true });
         layout.Controls.Add(target);
         layout.Controls.Add(new Label { Text = "PsSuspend 可执行文件：", AutoSize = true });
         layout.Controls.Add(Row(path, browse));
-        AddActions(form, layout, save);
+        var actions = new TableLayoutPanel
+        {
+            ColumnCount = 3, RowCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Anchor = AnchorStyles.Left | AnchorStyles.Right
+        };
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        actions.Controls.Add(save, 0, 0);
+        actions.Controls.Add(cancel, 1, 0);
+        actions.Controls.Add(download, 2, 0);
+        layout.Controls.Add(actions);
         return form.ShowDialog(owner) == DialogResult.OK ? selected : null;
+
+        void UpdateDownloadVisibility()
+        {
+            var executable = path.Text.Trim();
+            download.Visible = executable.Length == 0
+                ? !File.Exists(store.ResolvePsSuspendPath(settings with { PsSuspendPath = null }))
+                : !IsAbsoluteExecutablePath(executable) || !File.Exists(executable);
+        }
+
+        static bool IsAbsoluteExecutablePath(string executable) =>
+            Path.IsPathFullyQualified(executable) && executable.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
     }
 
     private static Label FieldTitle(string text) => new()

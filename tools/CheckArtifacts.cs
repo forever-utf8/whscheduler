@@ -4,7 +4,7 @@ using System.Text.Json;
 
 CheckPackage("whscheduler-win-x64.zip", "WHScheduler");
 CheckPackage("whscheduler-win11-smoke-x64.zip", "Win11Smoke");
-Console.WriteLine("Verified both ZIPs: win-x64 apphost, .NET 9 Windows Desktop framework reference, no runtime data, and the supplied PsSuspend only in the app package.");
+Console.WriteLine("Verified both ZIPs: win-x64 apphost, .NET 10 Windows Desktop framework references, no runtime data, and the supplied PsSuspend only in the app package.");
 
 void CheckPackage(string filename, string program)
 {
@@ -25,10 +25,12 @@ void CheckPackage(string filename, string program)
     using var config = JsonDocument.Parse(archive.GetEntry(program + ".runtimeconfig.json")!.Open());
     var options = config.RootElement.GetProperty("runtimeOptions");
     var frameworks = options.TryGetProperty("frameworks", out var multi) ? multi.EnumerateArray().ToArray() : [options.GetProperty("framework")];
-    if (options.GetProperty("tfm").GetString() != "net9.0" ||
-        !frameworks.Any(item => item.GetProperty("name").GetString() == "Microsoft.WindowsDesktop.App" &&
-            item.GetProperty("version").GetString()!.StartsWith("9.0.", StringComparison.Ordinal)) || archive.GetEntry("coreclr.dll") is not null)
-        throw new InvalidDataException("Expected an external .NET 9 Windows Desktop Runtime");
+    if (options.GetProperty("tfm").GetString() != "net10.0" || frameworks.Length != 2 ||
+        !frameworks.Any(item => item.GetProperty("name").GetString() == "Microsoft.NETCore.App") ||
+        !frameworks.Any(item => item.GetProperty("name").GetString() == "Microsoft.WindowsDesktop.App") ||
+        frameworks.Any(item => !Version.TryParse(item.GetProperty("version").GetString(), out var version) || version is not { Major: 10, Minor: 0 }) ||
+        archive.GetEntry("coreclr.dll") is not null)
+        throw new InvalidDataException("Expected an external .NET 10 Windows Desktop Runtime");
     const string helper = "bin/pssuspend.exe";
     var helperEntry = archive.GetEntry(helper);
     if (program == "WHScheduler")

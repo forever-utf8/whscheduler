@@ -164,6 +164,7 @@ internal static class LayoutSmoke
         PanelDialogs.OneShot(window, prior: null);
         Check(!inspect.Enabled, "已检查一次性计划弹窗");
         if (dialogFailure is not null) throw new InvalidOperationException("一次性计划弹窗验收失败", dialogFailure);
+        CheckTargetSettings(window, output, Check);
         return;
 
         Control Find(string name) => view.Controls.Find(name, true).Single();
@@ -172,5 +173,64 @@ internal static class LayoutSmoke
             if (!ok) throw new InvalidOperationException(caption);
             checks.Add(caption);
         }
+    }
+
+    private static void CheckTargetSettings(Form owner, string output, Action<bool, string> check)
+    {
+        var scratch = Directory.CreateTempSubdirectory("whscheduler-target-").FullName;
+        try
+        {
+            var store = new PortableStore(scratch);
+            var settings = new Settings { Target = "AcceptanceProbe" };
+            var bundled = store.ResolvePsSuspendPath(settings);
+            Directory.CreateDirectory(Path.GetDirectoryName(bundled)!);
+            var custom = Path.Combine(scratch, "custom-tool.exe");
+            Exception? failure = null;
+            using var inspect = new System.Windows.Forms.Timer { Interval = 50 };
+            inspect.Tick += (_, _) =>
+            {
+                var dialog = Application.OpenForms.Cast<Form>().SingleOrDefault(form => form.Owner == owner && form.Visible);
+                if (dialog is null) return;
+                inspect.Stop();
+                try
+                {
+                    Control Find(string name) => dialog.Controls.Find(name, true).Single();
+                    var save = Find("target-save");
+                    var cancel = Find("target-cancel");
+                    var download = Find("pssuspend-download");
+                    var path = Find("pssuspend-path");
+                    var browse = Find("pssuspend-browse");
+                    Point At(Control control) => dialog.PointToClient(control.PointToScreen(Point.Empty));
+                    check(download.Visible && download.Text == "微软官方下载" &&
+                        download.AccessibleDescription == "未检测到PsSuspend.exe程序（进程挂起/恢复的执行程序），去微软官方下载。",
+                        "缺少 PsSuspend 时显示官方下载入口和说明");
+                    check(At(save).Y == At(cancel).Y && At(cancel).Y == At(download).Y &&
+                        At(save).X + save.Width <= At(cancel).X && At(cancel).X + cancel.Width < At(download).X &&
+                        Math.Abs(At(browse).X + browse.Width - At(download).X - download.Width) <= dialog.LogicalToDeviceUnits(12),
+                        "保存和取消在底部左侧，下载按钮与右侧对齐");
+                    using (var shot = new Bitmap(dialog.Width, dialog.Height))
+                    {
+                        dialog.DrawToBitmap(shot, new Rectangle(Point.Empty, dialog.Size));
+                        shot.Save(Path.Combine(output, "target-settings-dialog.png"), ImageFormat.Png);
+                    }
+                    File.WriteAllBytes(custom, []);
+                    path.Text = custom;
+                    check(!download.Visible, "填写存在的可执行文件时隐藏下载按钮");
+                    path.Text = "custom-tool.exe";
+                    check(download.Visible, "相对路径不会被识别为有效的自定义可执行文件");
+                    File.WriteAllBytes(bundled, []);
+                    path.Text = "";
+                    check(!download.Visible, "路径留空且默认文件存在时隐藏下载按钮");
+                    path.Text = Path.Combine(scratch, "missing.exe");
+                    check(download.Visible, "自定义路径失效时即使默认文件仍存在也显示下载按钮");
+                }
+                catch (Exception error) { failure = error; }
+                finally { dialog.DialogResult = DialogResult.Cancel; }
+            };
+            inspect.Start();
+            check(PanelDialogs.Target(owner, settings, store) is null && !inspect.Enabled, "取消进程设置不会保存改动");
+            if (failure is not null) throw new InvalidOperationException("进程设置弹窗验收失败", failure);
+        }
+        finally { Directory.Delete(scratch, recursive: true); }
     }
 }
